@@ -1,12 +1,12 @@
 # ── Этап 1: сборка ──────────────────────────────────────────────────────────
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26.1-alpine AS builder
 
 WORKDIR /app
 
 # Копируем зависимости и загружаем модули (кэшируется отдельным слоем)
 COPY go.mod go.sum ./
 RUN go mod download
-RUN go install github.com/pressly/goose/v3/cmd/goose@latest
+RUN go install github.com/pressly/goose/v3/cmd/goose@v3.27.1
 
 # Копируем весь исходный код
 COPY . .

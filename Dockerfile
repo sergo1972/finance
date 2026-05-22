@@ -26,7 +26,8 @@ COPY --from=builder /app/server .
 COPY --from=builder /app/migrations ./migrations
 
 COPY --from=builder /go/bin/goose /usr/local/bin/goose
-
+COPY --from=builder /app/start.sh .
+RUN chmod +x start.sh
 
 # Копируем веб-файлы (HTML, CSS, JS)
 COPY --from=builder /app/web ./web

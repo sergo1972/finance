@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     description     TEXT,
     from_account_id INT REFERENCES accounts(id),
     to_account_id   INT REFERENCES accounts(id)
-);
+)
 
 -- +goose Down
 DROP TABLE IF EXISTS transactions;

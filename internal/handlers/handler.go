@@ -3,10 +3,13 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
+	"log"
 	"myfinance/internal/models"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 type Handler struct {
@@ -23,6 +26,7 @@ func NewHandler(db *sql.DB) *Handler {
 func (h *Handler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.db.Query("SELECT id, name, balance FROM accounts ORDER BY id")
 	if err != nil {
+		log.Printf("DB Query Error: %v", err) // <--- ДОБАВЛЕНО
 		http.Error(w, err.Error(), 500)
 		return
 	}
@@ -33,11 +37,14 @@ func (h *Handler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 		var a models.Account
 		err := rows.Scan(&a.ID, &a.Name, &a.Balance)
 		if err != nil {
+			log.Printf("Scan Error: %v", err) // <--- ДОБАВЛЕНО
 			http.Error(w, err.Error(), 500)
 			return
 		}
 		accounts = append(accounts, a)
 	}
+
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(accounts)
 }
 
@@ -61,14 +68,17 @@ func (h *Handler) GetAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(a)
 }
 
 // POST /api/accounts - создать счет
 func (h *Handler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req models.CreateAccountRequest
+
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid request", 400)
+		http.Error(w, "Invalid request body", 400)
 		return
 	}
 
@@ -77,16 +87,19 @@ func (h *Handler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 		"INSERT INTO accounts (name, balance) VALUES ($1, $2) RETURNING id",
 		req.Name, req.Balance,
 	).Scan(&id)
+
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		log.Printf("Error creating account: %v", err)
+		http.Error(w, "Failed to create account", 500)
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(201)
 	json.NewEncoder(w).Encode(map[string]int{"id": id})
 }
 
-// DELETE /api/accounts/{id} - удалить счет (только если нет транзакций)
+// DELETE /api/accounts/{id} - удалить счет
 func (h *Handler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	id, err := strconv.Atoi(idStr)
@@ -114,10 +127,10 @@ func (h *Handler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 // POST /api/transactions/income - пополнение
 func (h *Handler) Income(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AccountID   int     `json:"account_id"`
-		Amount      float64 `json:"amount"`
-		Description string  `json:"description"`
-		Date        string  `json:"date"`
+		AccountID   int             `json:"account_id"`
+		Amount      decimal.Decimal `json:"amount"`
+		Description string          `json:"description"`
+		Date        string          `json:"date"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request", 400)
@@ -142,8 +155,10 @@ func (h *Handler) Income(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 
 	// Вставляем транзакцию
-	_, err = tx.Exec(
-		"INSERT INTO transactions (date, amount, description, from_account_id, to_account_id) VALUES ($1, $2, $3, NULL, $4)",
+	_, err = tx.Exec(`
+		INSERT INTO transactions (
+			date, amount, description, from_account_id, to_account_id
+		) VALUES ($1, $2, $3, NULL, $4)`,
 		date, req.Amount, req.Description, req.AccountID,
 	)
 	if err != nil {
@@ -152,7 +167,9 @@ func (h *Handler) Income(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Обновляем баланс
-	_, err = tx.Exec("UPDATE accounts SET balance = balance + $1 WHERE id = $2", req.Amount, req.AccountID)
+	_, err = tx.Exec(`UPDATE accounts SET balance = balance + $1 WHERE id = $2`,
+		req.Amount, req.AccountID,
+	)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -163,6 +180,7 @@ func (h *Handler) Income(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(201)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
@@ -170,10 +188,10 @@ func (h *Handler) Income(w http.ResponseWriter, r *http.Request) {
 // POST /api/transactions/expense - трата
 func (h *Handler) Expense(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AccountID   int     `json:"account_id"`
-		Amount      float64 `json:"amount"`
-		Description string  `json:"description"`
-		Date        string  `json:"date"`
+		AccountID   int             `json:"account_id"`
+		Amount      decimal.Decimal `json:"amount"`
+		Description string          `json:"description"`
+		Date        string          `json:"date"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request", 400)
@@ -197,14 +215,20 @@ func (h *Handler) Expense(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	// Проверяем достаточно ли денег (опционально, если не хотим отрицательный баланс)
-	var balance float64
+	// Проверяем баланс
+	var balance decimal.Decimal
 	err = tx.QueryRow("SELECT balance FROM accounts WHERE id = $1", req.AccountID).Scan(&balance)
 	if err != nil {
-		http.Error(w, "Account not found", 404)
+		if err == sql.ErrNoRows {
+			http.Error(w, "Account not found", 404)
+		} else {
+			http.Error(w, err.Error(), 500)
+		}
 		return
 	}
-	if balance < req.Amount {
+
+	// Сравнение: если баланс < суммы траты
+	if balance.Cmp(req.Amount) < 0 {
 		http.Error(w, "Insufficient funds", 400)
 		return
 	}
@@ -229,6 +253,7 @@ func (h *Handler) Expense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(201)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
@@ -248,14 +273,19 @@ func (h *Handler) Transfer(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	// Проверяем достаточно ли денег
-	var balance float64
+	// Проверяем баланс источника
+	var balance decimal.Decimal
 	err = tx.QueryRow("SELECT balance FROM accounts WHERE id = $1", req.FromAccountID).Scan(&balance)
 	if err != nil {
-		http.Error(w, "Source account not found", 404)
+		if err == sql.ErrNoRows {
+			http.Error(w, "Source account not found", 404)
+		} else {
+			http.Error(w, err.Error(), 500)
+		}
 		return
 	}
-	if balance < req.Amount {
+
+	if balance.Cmp(req.Amount) < 0 {
 		http.Error(w, "Insufficient funds", 400)
 		return
 	}
@@ -270,13 +300,14 @@ func (h *Handler) Transfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Обновляем балансы
+	// Списываем у отправителя
 	_, err = tx.Exec("UPDATE accounts SET balance = balance - $1 WHERE id = $2", req.Amount, req.FromAccountID)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 
+	// Зачисляем получателю
 	_, err = tx.Exec("UPDATE accounts SET balance = balance + $1 WHERE id = $2", req.Amount, req.ToAccountID)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -288,13 +319,14 @@ func (h *Handler) Transfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(201)
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-// GET /api/transactions - получить все транзакции (с фильтрацией)
+// GET /api/transactions - получить все транзакции
 func (h *Handler) GetTransactions(w http.ResponseWriter, r *http.Request) {
-	accountID := r.URL.Query().Get("account_id") // опционально: фильтр по счету
+	accountID := r.URL.Query().Get("account_id")
 	limit := r.URL.Query().Get("limit")
 	if limit == "" {
 		limit = "100"
@@ -325,6 +357,7 @@ func (h *Handler) GetTransactions(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var t models.Transaction
 		var fromID, toID int
+		// Сканируем amount сразу в decimal.Decimal (так как в модели Transaction теперь decimal)
 		err := rows.Scan(&t.ID, &t.Date, &t.Amount, &t.Description, &fromID, &toID)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -338,5 +371,7 @@ func (h *Handler) GetTransactions(w http.ResponseWriter, r *http.Request) {
 		}
 		transactions = append(transactions, t)
 	}
+
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(transactions)
 }
